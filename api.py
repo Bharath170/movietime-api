@@ -1178,6 +1178,55 @@ async def dashboard():
 """
     return HTMLResponse(content=html_content)
 
+@app.get("/debug-search")
+def debug_search(q: str = "Pushpa"):
+    steps = {}
+    try:
+        payload = {"keyword": q, "page": 1, "perPage": 20}
+        url = "/wefeed-mobile-bff/subject-api/search"
+        steps["native"] = engine.api_request("POST", url, body_dict=payload)
+    except Exception as e:
+        steps["native_error"] = str(e)
+
+    try:
+        h5_home = engine.session.get(
+            f"{API_BASE}/home?host=moviebox.ph",
+            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            timeout=10
+        )
+        steps["h5_home_status"] = h5_home.status_code
+        x_user = h5_home.headers.get("x-user")
+        steps["h5_user_header"] = bool(x_user)
+        h5_token = ""
+        if x_user:
+            try:
+                h5_token = json.loads(x_user).get("token", "")
+            except Exception as te:
+                steps["token_parse_err"] = str(te)
+        steps["token_found"] = bool(h5_token)
+
+        h5_url = f"{API_BASE}/subject/search"
+        headers = {
+            "User-Agent": WEB_USER_AGENT,
+            "Referer": "https://moviebox.ph/",
+            "Origin": "https://moviebox.ph",
+        }
+        if h5_token:
+            headers["Authorization"] = f"Bearer {h5_token}"
+        resp = engine.session.post(
+            h5_url,
+            headers=headers,
+            json={"keyword": q, "page": 1, "perPage": 20},
+            timeout=15
+        )
+        steps["h5_search_status"] = resp.status_code
+        steps["h5_search_data_keys"] = list(resp.json().keys())
+        steps["h5_search_items_count"] = len(resp.json().get("data", {}).get("items", []))
+    except Exception as e:
+        steps["h5_error"] = str(e)
+
+    return steps
+
 @app.get("/search")
 def search(q: Optional[str] = Query(None), keyword: Optional[str] = Query(None), page: int = 1, per_page: int = 20):
     query_str = (q or keyword or "").strip()
