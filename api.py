@@ -1806,6 +1806,16 @@ async def telegram_broadcast(request: Request):
 
 LIVE_TV_CHANNELS = [
     {
+        "id": "sony-sports-ten-3-hd",
+        "name": "Sony Sports Ten 3 HD (Hindi)",
+        "language": "Hindi",
+        "category": "Sports",
+        "logo": "https://dtil.tmsimg.com/assets/GNLZZGG0025TCMR.png?lock=720x540",
+        "url": "https://r2.amml.in/sony-ten-3-hd/live.m3u8",
+        "quality": "1080p HD",
+        "description": "Official Sony Sports Network live Hindi broadcast - WWE RAW, SmackDown, international cricket tournaments, and UEFA Champions League."
+    },
+    {
         "id": "dd-sports",
         "name": "DD Sports HD (India Cricket & Sports)",
         "language": "Hindi/English",
