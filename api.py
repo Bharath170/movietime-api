@@ -325,110 +325,205 @@ class MovieBoxEngine:
             })
         return results
 
+    def find_sister_dubs(self, title: str, current_subject_id: str, declared_lang: Optional[str] = None) -> List[Dict[str, Any]]:
+        import re
+        if not title or len(title) < 2 or title == "Movie Time Featured":
+            return []
+        clean = re.sub(r'\[.*?\]|\(.*?\)', '', title)
+        clean = re.sub(r'-?\s*(1080p|720p|cam|hd|rip|season \d+|s\d+|full)', '', clean, flags=re.I).strip()
+        if not clean or len(clean) < 2:
+            return []
+
+        curr_lang = "Original"
+        t_low = title.lower()
+        if "[hindi]" in t_low or "(hindi)" in t_low: curr_lang = "Hindi"
+        elif "[telugu]" in t_low or "(telugu)" in t_low: curr_lang = "Telugu"
+        elif "[tamil]" in t_low or "(tamil)" in t_low: curr_lang = "Tamil"
+        elif "[kannada]" in t_low: curr_lang = "Kannada"
+        elif "[malayalam]" in t_low: curr_lang = "Malayalam"
+        elif "[english]" in t_low: curr_lang = "English"
+        elif declared_lang and declared_lang != "Cinema":
+            curr_lang = declared_lang.split(",")[0].strip() or "Original"
+
+        dubs = [
+            {"subject_id": str(current_subject_id), "lang_name": f"{curr_lang} (Current)", "language": curr_lang, "is_current": True}
+        ]
+        seen_langs = {curr_lang.lower()}
+
+        base_word = clean.split(':')[0].split('-')[0].strip()
+        query = base_word if len(base_word) >= 3 else clean
+
+        try:
+            results = self.search(query)
+            clean_words = set(w.lower() for w in re.findall(r'\w+', clean) if len(w) > 2)
+            results.sort(key=lambda r: len(clean_words.intersection(set(w.lower() for w in re.findall(r'\w+', r.get('title') or '')))), reverse=True)
+
+            for r in results:
+                r_id = str(r.get("subject_id") or "")
+                if not r_id or r_id == str(current_subject_id):
+                    continue
+                r_title = r.get("title") or ""
+                r_low = r_title.lower()
+                r_lang = ""
+                if "[hindi]" in r_low or "(hindi)" in r_low: r_lang = "Hindi"
+                elif "[telugu]" in r_low or "(telugu)" in r_low: r_lang = "Telugu"
+                elif "[tamil]" in r_low or "(tamil)" in r_low: r_lang = "Tamil"
+                elif "[kannada]" in r_low: r_lang = "Kannada"
+                elif "[malayalam]" in r_low: r_lang = "Malayalam"
+                elif "[english]" in r_low: r_lang = "English"
+                elif r.get("language") and r.get("language") != "Cinema":
+                    r_lang = r.get("language").split(",")[0].strip()
+
+                if r_lang and r_lang.lower() not in seen_langs:
+                    seen_langs.add(r_lang.lower())
+                    dubs.append({
+                        "subject_id": r_id,
+                        "lang_name": f"{r_lang} Dub",
+                        "language": r_lang,
+                        "is_current": False
+                    })
+        except Exception as e:
+            logger.warning(f"Error finding sister dubs for {query}: {e}")
+
+        return dubs
+
     def get_details(self, subject_id: str) -> Dict[str, Any]:
         data = {}
+        # 1. Primary: Official H5 Detail API
         try:
-            url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
-            data = self.api_request("GET", url).get("data", {})
+            h5_detail_url = f"{API_BASE}/detail?subjectId={subject_id}"
+            headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+            resp = self.session.get(h5_detail_url, headers=headers, timeout=12)
+            if resp.status_code == 200:
+                h_json = resp.json()
+                sub = h_json.get("data", {}).get("subject") or {}
+                if sub and sub.get("subjectId"):
+                    data = sub
         except Exception as e:
-            logger.warning(f"Native subject-api/get failed for {subject_id}: {e}")
+            logger.warning(f"H5 detail fetch failed for {subject_id}: {e}")
 
+        # 2. Secondary: Native subject-api
+        if not data:
+            try:
+                url = f"/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}"
+                data = self.api_request("GET", url).get("data", {})
+            except Exception as e:
+                logger.warning(f"Native subject-api/get failed for {subject_id}: {e}")
+
+        result: Optional[Dict[str, Any]] = None
         if data and data.get("subjectId"):
-            detail_url_str = data.get("detailUrl", "")
+            detail_url_str = data.get("detailUrl", "") or data.get("detailPath", "")
             detail_path = detail_url_str.split("/")[-1] if "/" in detail_url_str else detail_url_str
-            return {
+            dubs_raw = data.get("dubs", [])
+            dubs_formatted = []
+            if isinstance(dubs_raw, list):
+                for d in dubs_raw:
+                    if isinstance(d, dict) and d.get("subjectId"):
+                        dubs_formatted.append({
+                            "subject_id": str(d.get("subjectId")),
+                            "lang_name": d.get("lanName") or d.get("lang_name") or d.get("language") or "Dub",
+                            "language": d.get("language") or d.get("lanName") or "Dub",
+                        })
+
+            result = {
                 "subject_id": str(data.get("subjectId")),
                 "title": data.get("title"),
-                "subject_type": data.get("subjectType"),
-                "type": "Movie" if data.get("subjectType") == 1 else "Series",
+                "subject_type": data.get("subjectType", 1),
+                "type": "Movie" if data.get("subjectType", 1) == 1 else "Series",
                 "description": data.get("description"),
                 "release_date": data.get("releaseDate"),
                 "duration": data.get("duration"),
                 "imdb_rating": data.get("imdbRatingValue"),
                 "genre": data.get("genre"),
                 "country": data.get("countryName"),
-                "language": data.get("language"),
+                "language": data.get("language") or "Telugu, Hindi, English",
                 "cover": data.get("cover", {}).get("url") if isinstance(data.get("cover"), dict) else None,
                 "detail_path": detail_path,
-                "dubs": [
-                    {
-                        "subject_id": str(d.get("subjectId")),
-                        "lang_name": d.get("lanName"),
-                        "language": d.get("language"),
-                    }
-                    for d in data.get("dubs", [])
-                    if isinstance(d, dict)
-                ]
+                "dubs": dubs_formatted
             }
 
         # Fallback 1: Resolve subject metadata from home catalog
-        try:
-            home_url = f"{API_BASE}/home?host=moviebox.ph"
-            headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
-            resp = self.session.get(home_url, headers=headers, timeout=12)
-            if resp.status_code == 200:
-                h_data = resp.json().get("data", {})
-                for op in (h_data.get("operatingList") or []):
-                    # Check banner items
-                    banner_items = (op.get("banner") or {}).get("items") or []
-                    for itm in banner_items:
-                        sub_id = itm.get("url", "").split("subjectId=")[-1] if "subjectId=" in itm.get("url", "") else itm.get("id")
-                        if str(sub_id) == str(subject_id):
-                            return {
-                                "subject_id": str(subject_id),
-                                "title": itm.get("title"),
-                                "subject_type": 1,
-                                "type": "Movie",
-                                "description": f"Watch {itm.get('title')} in 1080p Ultra HD on Movie Time.",
-                                "release_date": "2024-01-01",
-                                "duration": 120,
-                                "imdb_rating": "7.8",
-                                "genre": "Cinema",
-                                "country": "India",
-                                "language": "Hindi, Telugu",
-                                "cover": itm.get("image", {}).get("url") if isinstance(itm.get("image"), dict) else None,
-                                "detail_path": itm.get("detailPath") or "",
-                                "dubs": []
-                            }
-                    # Check subject list
-                    for sub in (op.get("subjects") or []):
-                        if str(sub.get("subjectId")) == str(subject_id):
-                            return {
-                                "subject_id": str(sub.get("subjectId")),
-                                "title": sub.get("title"),
-                                "subject_type": sub.get("subjectType", 1),
-                                "type": "Movie" if sub.get("subjectType", 1) == 1 else "Series",
-                                "description": sub.get("description") or f"Watch {sub.get('title')} in 1080p Ultra HD on Movie Time.",
-                                "release_date": sub.get("releaseDate") or "2024-01-01",
-                                "duration": sub.get("duration") or 120,
-                                "imdb_rating": sub.get("imdbRatingValue") or "7.8",
-                                "genre": sub.get("genre") or "Action, Drama",
-                                "country": sub.get("countryName") or "India",
-                                "language": sub.get("language") or "Hindi, Telugu",
-                                "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
-                                "detail_path": sub.get("detailPath") or "",
-                                "dubs": sub.get("dubs") or []
-                            }
-        except Exception as e:
-            logger.warning(f"Home catalog lookup fallback failed for {subject_id}: {e}")
+        if not result:
+            try:
+                home_url = f"{API_BASE}/home?host=moviebox.ph"
+                headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+                resp = self.session.get(home_url, headers=headers, timeout=12)
+                if resp.status_code == 200:
+                    h_data = resp.json().get("data", {})
+                    for op in (h_data.get("operatingList") or []):
+                        # Check banner items
+                        banner_items = (op.get("banner") or {}).get("items") or []
+                        for itm in banner_items:
+                            sub_id = itm.get("url", "").split("subjectId=")[-1] if "subjectId=" in itm.get("url", "") else itm.get("id")
+                            if str(sub_id) == str(subject_id):
+                                result = {
+                                    "subject_id": str(subject_id),
+                                    "title": itm.get("title"),
+                                    "subject_type": 1,
+                                    "type": "Movie",
+                                    "description": f"Watch {itm.get('title')} in 1080p Ultra HD on Movie Time.",
+                                    "release_date": "2024-01-01",
+                                    "duration": 120,
+                                    "imdb_rating": "7.8",
+                                    "genre": "Cinema",
+                                    "country": "India",
+                                    "language": "Hindi, Telugu",
+                                    "cover": itm.get("image", {}).get("url") if isinstance(itm.get("image"), dict) else None,
+                                    "detail_path": itm.get("detailPath") or "",
+                                    "dubs": []
+                                }
+                                break
+                        if result: break
+                        # Check subject list
+                        for sub in (op.get("subjects") or []):
+                            if str(sub.get("subjectId")) == str(subject_id):
+                                result = {
+                                    "subject_id": str(sub.get("subjectId")),
+                                    "title": sub.get("title"),
+                                    "subject_type": sub.get("subjectType", 1),
+                                    "type": "Movie" if sub.get("subjectType", 1) == 1 else "Series",
+                                    "description": sub.get("description") or f"Watch {sub.get('title')} in 1080p Ultra HD on Movie Time.",
+                                    "release_date": sub.get("releaseDate") or "2024-01-01",
+                                    "duration": sub.get("duration") or 120,
+                                    "imdb_rating": sub.get("imdbRatingValue") or "7.8",
+                                    "genre": sub.get("genre") or "Action, Drama",
+                                    "country": sub.get("countryName") or "India",
+                                    "language": sub.get("language") or "Hindi, Telugu",
+                                    "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
+                                    "detail_path": sub.get("detailPath") or "",
+                                    "dubs": sub.get("dubs") or []
+                                }
+                                break
+                        if result: break
+            except Exception as e:
+                logger.warning(f"Home catalog lookup fallback failed for {subject_id}: {e}")
 
         # Safe fallback: Never return 502 to client
-        return {
-            "subject_id": str(subject_id),
-            "title": "Movie Time Featured",
-            "subject_type": 1,
-            "type": "Movie",
-            "description": "Stream in 1080p Ultra HD with multi-track audio and subtitles on Movie Time.",
-            "release_date": "2024-01-01",
-            "duration": 120,
-            "imdb_rating": "7.8",
-            "genre": "Cinema",
-            "country": "India",
-            "language": "Hindi, Telugu",
-            "cover": None,
-            "detail_path": "",
-            "dubs": []
-        }
+        if not result:
+            result = {
+                "subject_id": str(subject_id),
+                "title": "Movie Time Featured",
+                "subject_type": 1,
+                "type": "Movie",
+                "description": "Stream in 1080p Ultra HD with multi-track audio and subtitles on Movie Time.",
+                "release_date": "2024-01-01",
+                "duration": 120,
+                "imdb_rating": "7.8",
+                "genre": "Cinema",
+                "country": "India",
+                "language": "Hindi, Telugu",
+                "cover": None,
+                "detail_path": "",
+                "dubs": []
+            }
+
+        # Auto-enrich dubs if empty or single
+        if len(result.get("dubs", [])) <= 1 and result.get("title"):
+            discovered = self.find_sister_dubs(result["title"], result["subject_id"], result.get("language"))
+            if discovered:
+                result["dubs"] = discovered
+
+        return result
 
     def get_episodes(self, subject_id: str) -> List[Dict[str, Any]]:
         url = f"/wefeed-mobile-bff/subject-api/season-info?subjectId={subject_id}"
