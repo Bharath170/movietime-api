@@ -53,6 +53,7 @@ SECRET_KEY_ALT_B64 = "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
 MODERN_USER_AGENT = "com.community.mbox.in/50020137 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)"
 WEB_USER_AGENT = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
 API_BASE = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
+DEFAULT_H5_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOjY1MDUwMzIyODQzMzUxNTc2MCwiYXRwIjozLCJleHQiOiIxNzk2MDQwNzYxIiwiZXhwIjoxODAzODE2NzYxLCJpYXQiOjE3OTYwNDA0NjF9.iGCzFRSDto8fUPtsSZswn9pRzlPyuY5aJk5GAYTT-xA"
 NATIVE_API_BASE = "https://api3.aoneroom.com"
 BOOTSTRAP_HOST = "https://apig.inmoviebox.com"
 BOOTSTRAP_URL = f"{BOOTSTRAP_HOST}/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
@@ -258,59 +259,110 @@ class MovieBoxEngine:
             raise HTTPException(status_code=502, detail=f"API returned HTTP {resp.status_code}")
         return resp.json()
 
-    def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
-        # Upstream MovieBox BFF requires perPage <= 20
-        safe_per_page = min(max(int(per_page or 20), 1), 20)
-        payload = {"keyword": query, "page": page, "perPage": safe_per_page}
-        url = "/wefeed-mobile-bff/subject-api/search"
-        data = {}
-        try:
-            data = self.api_request("POST", url, body_dict=payload).get("data", {})
-        except Exception:
-            try:
-                # Force token refresh on error
-                self.bootstrap_token(force=True)
-                data = self.api_request("POST", url, body_dict=payload, retry_auth=False).get("data", {})
-            except Exception:
-                pass
+    def get_h5_token(self, force: bool = False) -> str:
+        if hasattr(self, "_h5_token") and self._h5_token and not force:
+            return self._h5_token
 
-        if not data or not (data.get("items") or data.get("list")):
-            try:
-                # Fallback to H5 web search with auto-acquired guest token
-                h5_home = self.session.get(
-                    f"{API_BASE}/home?host=moviebox.ph",
-                    headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
-                    timeout=10
-                )
-                h5_token = ""
-                if "x-user" in h5_home.headers:
-                    try:
-                        h5_token = json.loads(h5_home.headers["x-user"]).get("token", "")
-                    except Exception:
-                        pass
-                h5_url = f"{API_BASE}/subject/search"
-                headers = {
+        token = ""
+        try:
+            h5_home = self.session.get(
+                f"{API_BASE}/home?host=moviebox.ph",
+                headers={
                     "User-Agent": WEB_USER_AGENT,
                     "Referer": "https://moviebox.ph/",
-                    "Origin": "https://moviebox.ph",
-                }
-                if h5_token:
-                    headers["Authorization"] = f"Bearer {h5_token}"
-                resp = self.session.post(
+                    "Origin": "https://moviebox.ph"
+                },
+                timeout=8
+            )
+            # 1. Try x-user header
+            x_user = h5_home.headers.get("x-user")
+            if x_user:
+                try:
+                    token = json.loads(x_user).get("token", "")
+                except Exception:
+                    pass
+
+            # 2. Try set-cookie header
+            if not token and "set-cookie" in h5_home.headers:
+                m = re.search(r"token=([^;]+)", h5_home.headers["set-cookie"])
+                if m:
+                    token = m.group(1).strip()
+
+            # 3. Try response cookies
+            if not token and hasattr(h5_home, "cookies"):
+                token = h5_home.cookies.get("token") or ""
+
+            # 4. Try session cookies
+            if not token and hasattr(self.session, "cookies"):
+                token = self.session.cookies.get("token") or ""
+        except Exception as e:
+            logger.warning(f"Error fetching dynamic h5_token: {e}")
+
+        if not token:
+            token = DEFAULT_H5_TOKEN
+
+        self._h5_token = token
+        return token
+
+    def search(self, query: str, page: int = 1, per_page: int = 20) -> List[Dict[str, Any]]:
+        safe_per_page = min(max(int(per_page or 20), 1), 20)
+        token = self.get_h5_token()
+        h5_url = f"{API_BASE}/subject/search"
+        headers = {
+            "User-Agent": WEB_USER_AGENT,
+            "Referer": "https://moviebox.ph/",
+            "Origin": "https://moviebox.ph",
+            "Authorization": f"Bearer {token}",
+            "token": token,
+            "Cookie": f"token={token}",
+        }
+        data = {}
+        try:
+            resp = self.session.post(
+                h5_url,
+                headers=headers,
+                json={"keyword": query, "page": page, "perPage": safe_per_page},
+                timeout=12
+            )
+            if resp.status_code == 200:
+                data = resp.json().get("data", {})
+            elif resp.status_code in (400, 401, 403):
+                # Token might be expired or rejected - force refresh and retry
+                token = self.get_h5_token(force=True)
+                headers["Authorization"] = f"Bearer {token}"
+                headers["token"] = token
+                headers["Cookie"] = f"token={token}"
+                retry_resp = self.session.post(
                     h5_url,
                     headers=headers,
                     json={"keyword": query, "page": page, "perPage": safe_per_page},
-                    timeout=15
+                    timeout=12
                 )
-                if resp.status_code == 200:
-                    data = resp.json().get("data", {})
-            except Exception as e:
-                logger.warning(f"H5 search fallback failed for {query}: {e}")
+                if retry_resp.status_code == 200:
+                    data = retry_resp.json().get("data", {})
+        except Exception as e:
+            logger.warning(f"H5 search error for {query}: {e}")
+
+        # Native fallback if H5 had zero items
+        if not data or not (data.get("items") or data.get("list")):
+            try:
+                payload = {"keyword": query, "page": page, "perPage": safe_per_page}
+                url = "/wefeed-mobile-bff/subject-api/search"
+                data = self.api_request("POST", url, body_dict=payload).get("data", {})
+            except Exception:
+                pass
 
         raw_items = data.get("items", []) or data.get("list", [])
         results = []
         for item in raw_items:
             sub = item.get("subject", item)
+            cover_url = ""
+            cover_raw = sub.get("cover")
+            if isinstance(cover_raw, dict):
+                cover_url = cover_raw.get("url", "")
+            elif isinstance(cover_raw, str):
+                cover_url = cover_raw
+
             results.append({
                 "subject_id": str(sub.get("subjectId")),
                 "title": sub.get("title"),
@@ -318,10 +370,11 @@ class MovieBoxEngine:
                 "subject_type": sub.get("subjectType"),
                 "release_date": sub.get("releaseDate"),
                 "imdb_rating": sub.get("imdbRatingValue"),
-                "genre": sub.get("genre"),
-                "cover": sub.get("cover", {}).get("url") if isinstance(sub.get("cover"), dict) else None,
+                "genre": ", ".join(sub.get("genre", [])) if isinstance(sub.get("genre"), list) else (sub.get("genre") or ""),
+                "cover": cover_url,
                 "detail_path": sub.get("detailPath"),
-                "language": sub.get("language")
+                "language": sub.get("language") or "Hindi, Telugu, Tamil",
+                "description": sub.get("description") or "",
             })
         return results
 
@@ -1286,10 +1339,17 @@ def debug_search(q: str = "Pushpa"):
     try:
         h5_home = engine.session.get(
             f"{API_BASE}/home?host=moviebox.ph",
-            headers={"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"},
+            headers={
+                "User-Agent": WEB_USER_AGENT,
+                "Referer": "https://moviebox.ph/",
+                "Origin": "https://moviebox.ph"
+            },
             timeout=10
         )
         steps["h5_home_status"] = h5_home.status_code
+        steps["h5_home_headers_keys"] = list(h5_home.headers.keys())
+        steps["h5_home_set_cookie"] = h5_home.headers.get("set-cookie", "")
+        steps["h5_home_cookies"] = dict(h5_home.cookies) if hasattr(h5_home, "cookies") else {}
         x_user = h5_home.headers.get("x-user")
         steps["h5_user_header"] = bool(x_user)
         h5_token = ""
@@ -1335,7 +1395,15 @@ def search_suggest(q: Optional[str] = Query(None), keyword: Optional[str] = Quer
     if not query_str:
         return {"suggestions": []}
     url = f"{API_BASE}/subject/search-suggest"
-    headers = {"User-Agent": WEB_USER_AGENT, "Referer": "https://moviebox.ph/"}
+    token = engine.get_h5_token()
+    headers = {
+        "User-Agent": WEB_USER_AGENT,
+        "Referer": "https://moviebox.ph/",
+        "Origin": "https://moviebox.ph",
+        "Authorization": f"Bearer {token}",
+        "token": token,
+        "Cookie": f"token={token}",
+    }
     try:
         resp = engine.session.post(url, headers=headers, json={"keyword": query_str, "perPage": 10}, timeout=15)
         raw = resp.json().get("data", {}).get("items", [])
