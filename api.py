@@ -1382,6 +1382,7 @@ def debug_search(q: str = "Pushpa"):
 
     return steps
 
+@app.get("/api/search")
 @app.get("/search")
 def search(q: Optional[str] = Query(None), keyword: Optional[str] = Query(None), page: int = 1, per_page: int = 20):
     query_str = (q or keyword or "").strip()
@@ -1389,6 +1390,7 @@ def search(q: Optional[str] = Query(None), keyword: Optional[str] = Query(None),
         return {"query": "", "page": page, "results": []}
     return {"query": query_str, "page": page, "results": engine.search(query_str, page=page, per_page=per_page)}
 
+@app.get("/api/search/suggest")
 @app.get("/search/suggest")
 def search_suggest(q: Optional[str] = Query(None), keyword: Optional[str] = Query(None)):
     query_str = (q or keyword or "").strip()
@@ -1419,10 +1421,12 @@ def search_suggest(q: Optional[str] = Query(None), keyword: Optional[str] = Quer
         })
     return {"suggestions": suggestions}
 
+@app.get("/api/detail/{subject_id}")
 @app.get("/detail/{subject_id}")
 def get_detail(subject_id: str):
     return engine.get_details(subject_id)
 
+@app.get("/api/episodes/{subject_id}")
 @app.get("/episodes/{subject_id}")
 def get_episodes(subject_id: str):
     return {"subject_id": subject_id, "seasons": engine.get_episodes(subject_id)}
@@ -1535,6 +1539,7 @@ def get_tv_series(request: Request, page: int = 1, per_page: int = 24, sort: str
         ]
     }
 
+@app.get("/api/home")
 @app.get("/home")
 def get_home(request: Request):
     headers = get_upstream_headers(request)
